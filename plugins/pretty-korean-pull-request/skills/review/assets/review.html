@@ -62,6 +62,7 @@ kbd {
 .btn.primary:hover { filter: brightness(1.05); }
 .btn.primary kbd { background: transparent; border-color: rgba(255,255,255,.45); color: inherit; }
 .notice { color: var(--bug); font-size: 12px; }
+.notice.info { color: var(--fg-muted); }
 
 /* PR 목록 */
 .scroll { flex: 1; overflow: auto; }
@@ -95,6 +96,8 @@ kbd {
 .center.error h2 { color: var(--bug); }
 .spinner { width: 20px; height: 20px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; justify-content: center; }
+.actions .notice { flex-basis: 100%; }
 .mark { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; font-size: 16px; font-weight: 700; color: #fff; background: var(--sug); }
 .center.error .mark { background: var(--bug); }
 
@@ -191,13 +194,14 @@ const EVENTS = [
   { value: 'APPROVE', label: '승인' },
 ];
 const CONTEXT = 10; // 강조한 줄 앞뒤로 보여 줄 줄 수
-const TERMINAL = ['done', 'error', 'closed'];
+const TERMINAL = ['closed'];
 
 let state = null;      // 서버에서 받은 마지막 상태
 let version = 0;
 let cursor = 0;        // PR 목록에서 고른 위치(화면 순서 기준)
 let draft = null;      // 피드백 편집 내용. 게시할 때 한 번에 보낸다
 let notice = '';
+let noticeInfo = false;  // 오류가 아니라 안내 문구인지
 let polling = null;
 
 // ------------------------------------------------------------ DOM 도우미
@@ -225,9 +229,49 @@ const MOD = isMac ? '⌘' : 'Ctrl';
 const basename = path => path.split('/').pop();
 
 // 본문의 `코드`를 code 요소로 바꾼다. 나머지는 글자 그대로 넣는다.
+// GitHub 코멘트 단축 코드(:relaxed: 등) 중 자주 쓰는 것. 표에 없는 코드는 글자 그대로 보이고, GitHub에서는 이모지로 바뀐다.
+const EMOJI = {
+  smile: '😄', smiley: '😃', grinning: '😀', grin: '😁', laughing: '😆', satisfied: '😆', joy: '😂', rofl: '🤣',
+  sweat_smile: '😅', relaxed: '☺️', blush: '😊', slightly_smiling_face: '🙂', upside_down_face: '🙃', wink: '😉',
+  innocent: '😇', heart_eyes: '😍', star_struck: '🤩', kissing_heart: '😘', yum: '😋', stuck_out_tongue: '😛',
+  stuck_out_tongue_winking_eye: '😜', hugs: '🤗', thinking: '🤔', face_with_monocle: '🧐', nerd_face: '🤓',
+  sunglasses: '😎', partying_face: '🥳', smirk: '😏', neutral_face: '😐', expressionless: '😑', no_mouth: '😶',
+  roll_eyes: '🙄', grimacing: '😬', relieved: '😌', pensive: '😔', confused: '😕', worried: '😟',
+  slightly_frowning_face: '🙁', disappointed: '😞', sweat: '😓', cry: '😢', sob: '😭', open_mouth: '😮',
+  astonished: '😲', flushed: '😳', scream: '😱', fearful: '😨', exploding_head: '🤯', sleepy: '😪', sleeping: '😴',
+  angry: '😠', rage: '😡', skull: '💀', see_no_evil: '🙈', hear_no_evil: '🙉', speak_no_evil: '🙊', pray: '🙏',
+  clap: '👏', '+1': '👍', thumbsup: '👍', '-1': '👎', thumbsdown: '👎', ok_hand: '👌', raised_hands: '🙌',
+  muscle: '💪', wave: '👋', v: '✌️', crossed_fingers: '🤞', handshake: '🤝', point_up: '☝️', point_right: '👉',
+  point_left: '👈', point_down: '👇', raised_hand: '✋', eyes: '👀', heart: '❤️', orange_heart: '🧡',
+  yellow_heart: '💛', green_heart: '💚', blue_heart: '💙', purple_heart: '💜', broken_heart: '💔',
+  sparkling_heart: '💖', fire: '🔥', sparkles: '✨', star: '⭐', star2: '🌟', tada: '🎉', confetti_ball: '🎊',
+  rocket: '🚀', '100': '💯', boom: '💥', zap: '⚡', bulb: '💡', memo: '📝', pencil2: '✏️', bug: '🐛', wrench: '🔧',
+  hammer: '🔨', hammer_and_wrench: '🛠️', gear: '⚙️', construction: '🚧', rotating_light: '🚨', warning: '⚠️',
+  no_entry: '⛔', no_entry_sign: '🚫', stop_sign: '🛑', x: '❌', heavy_check_mark: '✔️', white_check_mark: '✅',
+  ballot_box_with_check: '☑️', question: '❓', grey_question: '❔', exclamation: '❗', bangbang: '‼️',
+  heavy_plus_sign: '➕', heavy_minus_sign: '➖', arrow_right: '➡️', arrow_up: '⬆️', arrow_down: '⬇️',
+  recycle: '♻️', lock: '🔒', unlock: '🔓', key: '🔑', mag: '🔍', link: '🔗', paperclip: '📎', pushpin: '📌',
+  package: '📦', art: '🎨', broom: '🧹', test_tube: '🧪', chart_with_upwards_trend: '📈',
+  chart_with_downwards_trend: '📉', hourglass: '⌛', hourglass_flowing_sand: '⏳', alarm_clock: '⏰',
+  calendar: '📆', speech_balloon: '💬', thought_balloon: '💭', coffee: '☕', beer: '🍺', beers: '🍻', cake: '🍰',
+  pizza: '🍕', trophy: '🏆', medal_sports: '🏅', gift: '🎁', balloon: '🎈', rainbow: '🌈', sunny: '☀️', cloud: '☁️',
+  umbrella: '☔', snowflake: '❄️', seedling: '🌱', four_leaf_clover: '🍀', cherry_blossom: '🌸', dog: '🐶',
+  cat: '🐱', turtle: '🐢', snail: '🐌', rabbit: '🐰', bear: '🐻', panda_face: '🐼', pig: '🐷', monkey: '🐒',
+  unicorn: '🦄', ghost: '👻', alien: '👽', robot: '🤖', poop: '💩', hankey: '💩', zzz: '💤', dart: '🎯',
+  checkered_flag: '🏁', triangular_flag_on_post: '🚩', money_with_wings: '💸', moneybag: '💰', shield: '🛡️',
+  crown: '👑', gem: '💎', bell: '🔔', mega: '📣', loudspeaker: '📢', books: '📚', book: '📖', bookmark: '🔖',
+  clipboard: '📋', file_folder: '📁', computer: '💻', keyboard: '⌨️', floppy_disk: '💾', label: '🏷️', new: '🆕',
+  ok: '🆗', sos: '🆘', up: '🆙', cool: '🆒', free: '🆓', red_circle: '🔴', green_circle: '🟢', yellow_circle: '🟡',
+  large_blue_circle: '🔵', white_circle: '⚪', black_circle: '⚫'
+};
+
+function emojify(text) {
+  return text.replace(/:([a-z0-9_+-]+):/g, (all, name) => EMOJI[name] || all);
+}
+
 function inline(text) {
   return text.split(/(`[^`\n]+`)/).map(part =>
-    part.length > 2 && part.startsWith('`') && part.endsWith('`') ? el('code', {}, part.slice(1, -1)) : part);
+    part.length > 2 && part.startsWith('`') && part.endsWith('`') ? el('code', {}, part.slice(1, -1)) : emojify(part));
 }
 
 function ago(iso) {
@@ -281,8 +325,10 @@ function enter(next) {
   if (next.phase === 'feedback' && (!draft || draft.number !== next.number)) {
     draft = makeDraft(next.review);
   }
+  if (next.phase === 'list') draft = null;
   if (TERMINAL.includes(next.phase)) stop();
-  notice = '';
+  notice = next.phase === 'list' ? (next.message || '') : '';
+  noticeInfo = !!notice;
   render();
 }
 
@@ -343,6 +389,10 @@ async function cancel() {
   try { await post('cancel'); await poll(); } catch (e) { say(e.message); }
 }
 
+async function back() {
+  try { await post('back'); await poll(); } catch (e) { say(e.message); }
+}
+
 async function closePage() {
   try { await post('close'); await poll(); } catch (e) { say(e.message); }
 }
@@ -353,23 +403,54 @@ async function select(number) {
 
 function say(text) {
   notice = text;
+  noticeInfo = false;
   const box = document.getElementById('notice');
+  if (box) box.className = 'notice';
   if (box) box.textContent = text;
 }
 
 // ------------------------------------------------------------ 화면
 
+// 다시 그려도 스크롤 위치가 바뀌지 않게, 스크롤 영역별 위치를 기억했다가 되돌린다.
+// 선택한 줄은 선택이 바뀌었을 때만 화면 안으로 끌어온다.
+const SCROLLERS = ['.scroll', '.items', '.detail'];
+let lastFocus = '';
+
+function focusKey() {
+  if (!state) return '';
+  if (state.phase === 'list') return `list:${cursor}`;
+  if (state.phase === 'feedback' && draft) {
+    const item = draft.order[draft.cursor];
+    return `feedback:${state.number}:${item ? item.id : ''}`;
+  }
+  return `${state.phase}:${state.number || ''}`;
+}
+
 function render() {
   const app = document.getElementById('app');
   const active = document.activeElement;
   const focusId = active && active.id;
+  const key = focusKey();
+  const moved = key !== lastFocus;
+  const samePhase = lastFocus.split(':')[0] === key.split(':')[0];
+  const kept = SCROLLERS.map(sel => { const box = app.querySelector(sel); return box ? box.scrollTop : 0; });
+  lastFocus = key;
   app.replaceChildren(...screen());
+  if (samePhase) {
+    SCROLLERS.forEach((sel, i) => {
+      // 다른 피드백으로 옮겼으면 오른쪽 diff는 새 파일이므로 위치를 되돌리지 않는다.
+      if (sel === '.detail' && moved) return;
+      const box = app.querySelector(sel);
+      if (box) box.scrollTop = kept[i];
+    });
+  }
   document.title = state && state.number ? `#${state.number} 리뷰` : 'PR 리뷰';
   if (draft && draft.editing && state.phase === 'feedback') {
     focusEnd(draft.editing === 'body' ? 'body' : 'suggestion');
   } else if (focusId && document.getElementById(focusId)) {
     document.getElementById(focusId).focus();
   }
+  if (!moved) return;
   const row = app.querySelector('.pr.active, .item.active');
   if (row) row.scrollIntoView({ block: 'nearest' });
   const slot = app.querySelector('tr.slot');
@@ -424,7 +505,13 @@ function listScreen() {
       return el('div', {
         class: 'pr' + (i === cursor ? ' active' : ''),
         onclick: () => { cursor = i; select(pr.number); },
-        onmousemove: () => { if (cursor !== i) { cursor = i; render(); } },
+        onmousemove: e => {
+          if (cursor === i) return;
+          cursor = i;
+          lastFocus = focusKey();  // 마우스로 고른 줄은 스크롤하지 않는다
+          document.querySelectorAll('.pr.active').forEach(row => row.classList.remove('active'));
+          e.currentTarget.classList.add('active');
+        },
       },
         el('span', { class: 'num' }, `#${pr.number}`),
         el('span', { class: 'title', title: pr.title }, pr.title),
@@ -447,7 +534,7 @@ function listScreen() {
       flat.length ? body : el('div', { class: 'empty-state' }, '열린 PR이 없습니다.'))),
     el('div', { class: 'statusbar' },
       hint(kbd('↑', '↓'), '이동'), hint(kbd('Enter'), '리뷰 시작'), hint(kbd('Esc'), '닫기'),
-      el('span', { class: 'notice', id: 'notice' }, notice)),
+      el('span', { class: noticeInfo ? 'notice info' : 'notice', id: 'notice' }, notice)),
   ];
 }
 
@@ -458,7 +545,7 @@ function waitScreen(title, text, cancellable) {
     el('header', {}, prTitle()),
     el('div', { class: 'center' },
       el('div', { class: 'spinner' }), el('h2', {}, title), el('p', {}, text),
-      el('span', { class: 'notice', id: 'notice' }, notice),
+      el('span', { class: noticeInfo ? 'notice info' : 'notice', id: 'notice' }, notice),
       cancellable ? el('button', { class: 'btn', onclick: cancel }, '리뷰 취소', el('kbd', {}, 'Esc')) : null),
   ];
 }
@@ -469,8 +556,15 @@ function doneScreen() {
     el('div', { class: 'center' },
       el('div', { class: 'mark' }, '✓'), el('h2', {}, '리뷰를 게시했습니다'),
       state.url ? el('a', { href: state.url, target: '_blank', rel: 'noopener noreferrer' }, state.url) : null,
-      el('p', {}, '이 탭은 닫아도 됩니다.')),
+      nextActions()),
   ];
+}
+
+function nextActions() {
+  return el('div', { class: 'actions' },
+    el('button', { class: 'btn primary', onclick: back }, '다른 PR 리뷰', el('kbd', {}, 'Enter')),
+    el('button', { class: 'btn', onclick: closePage }, '닫기', el('kbd', {}, 'Esc')),
+    el('span', { class: noticeInfo ? 'notice info' : 'notice', id: 'notice' }, notice));
 }
 
 function endScreen(title, text, isError) {
@@ -479,7 +573,8 @@ function endScreen(title, text, isError) {
     el('div', { class: 'center' + (isError ? ' error' : '') },
       isError ? el('div', { class: 'mark' }, '!') : null,
       el('h2', {}, title), el('p', {}, text || ''),
-      el('p', {}, isError ? '오류와 게시하려던 내용은 Claude Code 대화창에도 남겨 두었습니다.' : '이 탭은 닫아도 됩니다.')),
+      el('p', {}, isError ? '오류와 게시하려던 내용은 Claude Code 대화창에도 남겨 두었습니다.' : '이 탭은 닫아도 됩니다.'),
+      isError ? nextActions() : null),
   ];
 }
 
@@ -527,7 +622,7 @@ function feedbackScreen() {
   return [
     el('header', {}, prTitle(),
       el('span', { class: 'spacer' }),
-      el('span', { class: 'notice', id: 'notice' }, notice),
+      el('span', { class: noticeInfo ? 'notice info' : 'notice', id: 'notice' }, notice),
       el('span', { class: 'meta' }, `피드백 ${items.length}개 중 ${count}개 게시`),
       el('button', { class: 'btn', onclick: cancel }, '취소'),
       el('button', { class: 'btn primary', onclick: publish }, count ? `게시 ${count}개` : '게시', el('kbd', {}, `${MOD}↵`))),
@@ -684,6 +779,13 @@ document.addEventListener('keydown', e => {
   }
 
   if (state.phase === 'reviewing' && e.key === 'Escape') { e.preventDefault(); cancel(); return; }
+  if (state.phase === 'done' || state.phase === 'error') {
+    if (e.key === 'Enter') back();
+    else if (e.key === 'Escape') closePage();
+    else return;
+    e.preventDefault();
+    return;
+  }
 
   if (state.phase !== 'feedback') return;
   const items = draft.order;

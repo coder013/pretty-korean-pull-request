@@ -9,8 +9,9 @@
   reviewing --dir <dir> --number <n>     리뷰 중 화면으로 바꾼다
   feedback --dir <dir> --review <file> --diff <file>
                                          피드백 편집 화면을 보여 준다
-  done --dir <dir> --url <url>           게시 결과를 보여 주고 서버를 끝낸다
-  error --dir <dir> --message <text>     오류를 보여 주고 서버를 끝낸다
+  done --dir <dir> --url <url>           게시 결과를 보여 준다. 사용자는 목록으로 돌아가 다른 PR을 고를 수 있다
+  error --dir <dir> --message <text>     오류를 보여 준다. 사용자는 목록으로 돌아갈 수 있다
+  prs --dir <dir> --viewer <login>       gh pr list 출력을 표준 입력으로 받아 PR 목록을 새로 고친다
   stop --dir <dir>                       서버를 끝낸다
   ranges --diff <file>                   파일별로 코멘트를 달 수 있는 줄 범위를 출력한다
 
@@ -39,7 +40,7 @@ PAGE = HERE.parent / "assets" / "review.html"
 
 SEVERITIES = ["버그", "제안", "질문", "사소"]
 EVENTS = ["COMMENT", "REQUEST_CHANGES", "APPROVE"]
-TERMINAL = {"done", "error", "closed"}
+TERMINAL = {"closed"}
 
 IDLE_SECONDS = float(os.environ.get("PKR_IDLE_SECONDS", 30 * 60))
 LINGER_SECONDS = float(os.environ.get("PKR_LINGER_SECONDS", 5))
@@ -138,6 +139,10 @@ class Invalid(ValueError):
     pass
 
 
+class Stale(Invalid):
+    """사용자가 취소했거나 다른 PR로 넘어가서, 스킬이 보낸 결과가 더는 필요 없을 때."""
+
+
 def build_payload(review, choice):
     """페이지에서 받은 선택과 편집 내용으로 GitHub 리뷰 API 요청 본문을 만든다."""
     items = {item["id"]: item for item in review["items"]}
@@ -205,6 +210,9 @@ class Session:
         if phase in TERMINAL and self.ended_at is None:
             self.ended_at = time.monotonic()
         self.lock.notify_all()
+
+    def to_list(self, message=None):
+        self.set_phase("list", number=None, review=None, files=None, url=None, message=message)
 
     def push(self, event):
         self.events.append(event)
@@ -353,6 +361,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.session.last_page = time.monotonic()
                 result = handler(self.server.session, data)
             return self.send_json(200, result or {"ok": True})
+        except Stale as e:
+            return self.send_json(409, {"ok": False, "stale": True, "error": str(e)})
         except Invalid as e:
             return self.send_json(400, {"ok": False, "error": str(e)})
 
@@ -385,11 +395,16 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def api_cancel(self, s, data):
-        if s.phase in TERMINAL or s.phase == "posting":
+        if s.phase not in ("reviewing", "feedback"):
             raise Invalid("취소할 수 있는 단계가 아닙니다.")
-        s.set_phase("closed", message="리뷰를 취소했습니다. 아무것도 게시하지 않았습니다.")
-        s.seen = s.version
-        s.push({"type": "cancel"})
+        number = s.number
+        s.to_list(message=f"#{number} 리뷰를 취소했습니다. 아무것도 게시하지 않았습니다.")
+        s.push({"type": "cancel", "number": number})
+
+    def api_back(self, s, data):
+        if s.phase not in ("done", "error"):
+            raise Invalid("목록으로 돌아갈 수 있는 단계가 아닙니다.")
+        s.to_list()
 
     def api_close(self, s, data):
         if s.phase in TERMINAL or s.phase == "posting":
@@ -404,15 +419,21 @@ class Handler(BaseHTTPRequestHandler):
         if s.phase in TERMINAL:
             raise Invalid("리뷰가 이미 끝났습니다.")
 
+    def current(self, s, number):
+        """스킬이 다루는 PR이 지금 페이지에서 리뷰 중인 PR인지 확인한다."""
+        self.alive(s)
+        if s.phase != "reviewing" or number != s.number:
+            raise Stale(f"#{number} 리뷰는 사용자가 취소했습니다.")
+
     def ctl_reviewing(self, s, data):
         self.alive(s)
         s.set_phase("reviewing", number=data.get("number", s.number))
 
     def ctl_feedback(self, s, data):
-        self.alive(s)
         review = data.get("review")
         if not isinstance(review, dict) or not isinstance(review.get("items"), list):
             raise Invalid("review 형식이 올바르지 않습니다.")
+        self.current(s, review.get("number"))
         for item in review["items"]:
             if item.get("severity") not in SEVERITIES:
                 raise Invalid(f"심각도가 올바르지 않습니다: {item.get('severity')}")
@@ -425,10 +446,21 @@ class Handler(BaseHTTPRequestHandler):
         s.set_phase("feedback", review=review, files=shown, number=review.get("number", s.number))
 
     def ctl_done(self, s, data):
+        self.alive(s)
         s.set_phase("done", url=data.get("url"))
 
     def ctl_error(self, s, data):
+        self.alive(s)
         s.set_phase("error", message=data.get("message", "오류가 발생했습니다."))
+
+    def ctl_prs(self, s, data):
+        self.alive(s)
+        prs = data.get("prs")
+        if not isinstance(prs, list):
+            raise Invalid("prs 형식이 올바르지 않습니다.")
+        s.prs = prs
+        s.version += 1
+        s.lock.notify_all()
 
     def ctl_stop(self, s, data):
         s.set_phase("closed", message="리뷰 페이지를 닫았습니다.")
@@ -610,6 +642,8 @@ def simple(args, name, body):
     if result is None:
         emit({"ok": False, "closed": True, "error": "리뷰 페이지 서버가 이미 끝났습니다."}, 1)
     status, value = result
+    if status == 409:
+        emit({"ok": False, "cancelled": True, "error": (value or {}).get("error", "")}, 1)
     if status != 200:
         emit({"ok": False, "error": (value or {}).get("error", f"HTTP {status}")}, 1)
     emit({"ok": True})
@@ -619,6 +653,11 @@ def cmd_feedback(args):
     review = json.loads(Path(args.review).read_text(encoding="utf-8"))
     diff = Path(args.diff).read_text(encoding="utf-8", errors="replace")
     simple(args, "feedback", {"review": review, "diff": diff})
+
+
+def cmd_prs(args):
+    raw = json.loads(sys.stdin.read() if args.prs == "-" else Path(args.prs).read_text(encoding="utf-8"))
+    simple(args, "prs", {"prs": pr_rows(raw, args.viewer)})
 
 
 def cmd_ranges(args):
@@ -652,6 +691,10 @@ def main(argv=None):
     p = sub.add_parser("error")
     p.add_argument("--dir", required=True)
     p.add_argument("--message", required=True)
+    p = sub.add_parser("prs")
+    p.add_argument("--dir", required=True)
+    p.add_argument("--viewer", required=True)
+    p.add_argument("--prs", default="-", help="gh pr list 출력 파일. 기본값은 표준 입력")
     p = sub.add_parser("ranges")
     p.add_argument("--diff", required=True)
 
@@ -673,6 +716,8 @@ def main(argv=None):
     elif args.command == "stop":
         result = control(args.dir, "POST", "stop", {})
         emit({"ok": True, "stopped": result is not None})
+    elif args.command == "prs":
+        cmd_prs(args)
     elif args.command == "ranges":
         cmd_ranges(args)
 

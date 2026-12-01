@@ -13,8 +13,9 @@ description: 저장소의 열린 PR을 골라 자연스러운 한국어로 리�
 | `SERVER wait --dir <dir>` | 페이지에서 사용자가 한 다음 동작을 JSON 한 줄로 출력하고 끝난다 |
 | `SERVER ranges --diff <파일>` | 파일별로 코멘트를 달 수 있는 줄 범위를 출력한다 |
 | `SERVER feedback --dir <dir> --review <파일> --diff <파일>` | 피드백 편집 화면을 보여 준다 |
-| `SERVER done --dir <dir> --url <url>` | 게시 결과를 보여 주고 서버를 끝낸다 |
-| `SERVER error --dir <dir> --message <문장>` | 오류를 보여 주고 서버를 끝낸다 |
+| `SERVER done --dir <dir> --url <url>` | 게시 결과를 보여 준다. 사용자는 목록으로 돌아가 다른 PR을 고를 수 있다 |
+| `SERVER error --dir <dir> --message <문장>` | 오류를 보여 준다. 사용자는 목록으로 돌아갈 수 있다 |
+| `SERVER prs --dir <dir> --viewer <login>` | 표준 입력으로 받은 PR 목록으로 페이지의 목록을 새로 고친다 |
 | `SERVER stop --dir <dir>` | 서버를 끝낸다 |
 
 모든 명령은 JSON 한 줄을 출력한다. `ok`가 `false`이면 `error`에 이유가 있다.
@@ -50,9 +51,10 @@ description: 저장소의 열린 PR을 골라 자연스러운 한국어로 리�
 |---|---|
 | `{"type":"select","number":N}` | 3~4단계(리뷰, 피드백 쓰기)를 진행한다 |
 | `{"type":"publish",...}` | 5단계(게시)를 진행한다 |
-| `{"type":"cancel"}`, `{"type":"close"}`, `{"type":"closed"}` | 아무것도 게시하지 않고, 텍스트 없이 턴을 끝낸다 |
+| `{"type":"cancel","number":N}` | 사용자가 그 PR의 리뷰를 취소하고 목록으로 돌아갔다. 아무것도 게시하지 않고, `wait`를 다시 백그라운드로 실행한 뒤 텍스트 없이 턴을 끝낸다 |
+| `{"type":"close"}`, `{"type":"closed"}` | 아무것도 게시하지 않고, 텍스트 없이 턴을 끝낸다. `wait`를 다시 실행하지 않는다 |
 
-`closed`는 사용자가 페이지를 30분 넘게 버려 두었거나 서버가 끝난 경우다. 다시 `wait`를 실행하지 않는다.
+페이지는 사용자가 닫을 때까지 열려 있다. 리뷰를 하나 게시하거나 취소해도 목록으로 돌아가서 다른 PR을 고를 수 있으므로, `close`와 `closed`가 아니면 처리를 마친 뒤 항상 `wait`를 다시 백그라운드로 실행한다. `closed`는 사용자가 페이지를 30분 넘게 버려 두었거나 서버가 끝난 경우다.
 
 흐름이 멈췄을 때(사용자가 "리뷰 계속", "리뷰 페이지가 그대로야"라고 말할 때)는 같은 `dir`로 `wait`를 다시 백그라운드로 실행한다. 이미 받지 못한 동작이 있으면 바로 출력된다. 서버가 끝났으면 `closed`가 나오므로, 그때는 스킬을 처음부터 다시 실행하라고 안내한다.
 
@@ -144,7 +146,8 @@ O  회원 목록이 비어 있으면 `first()`가 `NoSuchElementException`을 �
    SERVER feedback --dir <dir> --review <dir>/review.json --diff <dir>/pr.diff
    ```
    - `diff 범위 밖을 가리키는 피드백이 있습니다`로 실패하면, 오류에 나온 피드백을 전체 의견으로 옮기고 다시 실행한다.
-   - `closed: true`이면 사용자가 리뷰 중에 취소했거나 서버가 끝난 것이다. 텍스트 없이 턴을 끝낸다.
+   - `cancelled: true`이면 사용자가 리뷰 중에 취소했다. 이 리뷰는 버리고 3번(`wait`)으로 넘어간다.
+   - `closed: true`이면 서버가 끝난 것이다. 텍스트 없이 턴을 끝낸다.
 3. `SERVER wait --dir <dir>`를 백그라운드로 실행하고, 텍스트 없이 턴을 끝낸다. 피드백 개수와 내용은 페이지에 나온다.
 
 ## 5. 게시
@@ -157,8 +160,17 @@ O  회원 목록이 비어 있으면 `first()`가 `NoSuchElementException`을 �
    ```bash
    gh api repos/<repo>/pulls/<number>/reviews --method POST --input <payload> --jq .html_url
    ```
-2. 성공하면 `SERVER done --dir <dir> --url <리뷰 URL>`을 실행하고, 텍스트 없이 턴을 끝낸다. URL은 페이지에 나온다.
-3. 실패하면 아래 순서로 처리한다. 서버가 끝나면 세션 폴더가 지워지므로, `payload`를 먼저 읽는다.
-   1. `payload` 파일을 Read로 읽는다.
-   2. `SERVER error --dir <dir> --message "<gh 오류 메시지>"`를 실행한다.
-   3. 대화창에 `gh`의 오류 메시지를 그대로 보여 주고, 게시하려던 피드백(파일:줄, 본문)을 남겨 직접 옮길 수 있게 한다. 줄 위치 오류이거나 PR에 새 커밋이 올라온 경우라면, 다시 리뷰할지 묻는다.
+2. 성공하면 `SERVER done --dir <dir> --url <리뷰 URL>`을 실행한다. URL은 페이지에 나온다.
+3. 방금 리뷰한 PR의 상태가 바뀌었으므로, 1단계와 같은 `gh pr list` 출력으로 페이지의 목록을 새로 고친다.
+   ```bash
+   gh pr list --state open --limit 500 --json number,title,author,additions,deletions,reviewRequests,updatedAt,isDraft,reviewDecision,latestReviews \
+     | SERVER prs --dir <dir> --viewer <login>
+   ```
+4. `SERVER wait --dir <dir>`를 백그라운드로 실행하고, 텍스트 없이 턴을 끝낸다.
+
+게시가 실패하면 아래 순서로 처리한다.
+
+1. `payload` 파일을 Read로 읽는다. 사용자가 다음 PR을 고르면 이 파일을 덮어쓰므로 먼저 읽는다.
+2. `SERVER error --dir <dir> --message "<gh 오류 메시지>"`를 실행한다.
+3. 대화창에 `gh`의 오류 메시지를 그대로 보여 주고, 게시하려던 피드백(파일:줄, 본문)을 남겨 직접 옮길 수 있게 한다. 줄 위치 오류이거나 PR에 새 커밋이 올라온 경우라면, 페이지에서 같은 PR을 다시 고르면 새로 리뷰한다고 안내한다.
+4. `SERVER wait --dir <dir>`를 백그라운드로 실행하고 턴을 끝낸다.

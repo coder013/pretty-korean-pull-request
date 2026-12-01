@@ -336,6 +336,11 @@ class FlowTest(ServerCase):
         (folder / "pr.diff").write_text(DIFF, encoding="utf-8")
         return str(folder / "review.json"), str(folder / "pr.diff")
 
+    def write_json(self, name, value):
+        path = Path(self.tmp.name) / name
+        path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        return str(path)
+
     def test_select_publish_done(self):
         self.assertEqual(self.state()["prs"], PRS["prs"])
 
@@ -372,7 +377,22 @@ class FlowTest(ServerCase):
         self.assertTrue(self.run_cmd("done", "--dir", self.dir, "--url", "https://github.com/octo/sample/pull/7#r1")["ok"])
         state = self.state()
         self.assertEqual((state["phase"], state["url"]), ("done", "https://github.com/octo/sample/pull/7#r1"))
-        self.assertTrue(self.wait_gone(5), "게시를 마친 뒤 서버가 끝나지 않았습니다")
+
+        # 게시를 마쳐도 서버는 남아 있고, 목록으로 돌아가 다른 PR을 고를 수 있다
+        time.sleep(1)
+        self.assertTrue(self.port_open(), "게시를 마친 뒤 서버가 끝났습니다")
+        refreshed = [dict(GH_PRS[0], reviewDecision="APPROVED")]
+        out = self.run_cmd("prs", "--dir", self.dir, "--viewer", "me", "--prs", self.write_json("refreshed.json", refreshed))
+        self.assertTrue(out["ok"])
+        self.assertEqual(self.page_post("back")[0], 200)
+        state = self.state()
+        self.assertEqual(state["phase"], "list")
+        self.assertNotIn("url", state)
+        self.assertEqual([(p["number"], p["review"]) for p in state["prs"]], [(7, "approved")])
+
+        proc = self.start_wait()
+        self.assertEqual(self.page_post("select", {"number": 7})[0], 200)
+        self.assertEqual(self.finish(proc), {"type": "select", "number": 7})
 
     def test_feedback_out_of_range_is_rejected(self):
         self.page_post("select", {"number": 7})
@@ -384,14 +404,26 @@ class FlowTest(ServerCase):
         self.assertFalse(out["ok"])
         self.assertIn("src/Batch.kt:30", out["error"])
 
-    def test_cancel(self):
-        self.page_post("select", {"number": 8})
+    def test_cancel_returns_to_list(self):
+        self.page_post("select", {"number": 7})
         proc = self.start_wait()
         self.assertEqual(self.finish(proc)["type"], "select")
         proc = self.start_wait()
         self.assertEqual(self.page_post("cancel")[0], 200)
-        self.assertEqual(self.finish(proc), {"type": "cancel"})
-        self.assertTrue(self.wait_gone(5))
+        self.assertEqual(self.finish(proc), {"type": "cancel", "number": 7})
+        state = self.state()
+        self.assertEqual(state["phase"], "list")
+        self.assertIn("#7 리뷰를 취소했습니다", state["message"])
+
+        # 취소한 뒤에 도착한 피드백은 받지 않는다
+        review, diff = self.files()
+        out = self.run_cmd("feedback", "--dir", self.dir, "--review", review, "--diff", diff)
+        self.assertEqual((out["ok"], out["cancelled"]), (False, True))
+        self.page_post("select", {"number": 8})
+        out = self.run_cmd("feedback", "--dir", self.dir, "--review", review, "--diff", diff)
+        self.assertEqual((out["ok"], out["cancelled"]), (False, True))
+        self.assertEqual(self.state()["phase"], "reviewing")
+        self.assertTrue(self.port_open())
 
     def test_close(self):
         proc = self.start_wait()
@@ -403,7 +435,9 @@ class FlowTest(ServerCase):
         self.assertTrue(self.run_cmd("error", "--dir", self.dir, "--message", "gh 실패")["ok"])
         state = self.state()
         self.assertEqual((state["phase"], state["message"]), ("error", "gh 실패"))
-        self.assertTrue(self.wait_gone(5))
+        self.assertEqual(self.page_post("back")[0], 200)
+        self.assertEqual(self.state()["phase"], "list")
+        self.assertEqual(self.page_post("back")[0], 400)
 
 
 class LifetimeTest(ServerCase):
