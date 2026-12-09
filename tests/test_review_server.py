@@ -347,12 +347,15 @@ class FlowTest(ServerCase):
         proc = self.start_wait()
         time.sleep(0.3)
         self.assertEqual(self.page_post("select", {"number": 7})[0], 200)
-        self.assertEqual(self.finish(proc), {"type": "select", "number": 7})
-        self.assertEqual(self.state()["phase"], "reviewing")
+        self.assertEqual(self.finish(proc), {"type": "select", "number": 7, "round": 1})
+        state = self.state()
+        self.assertEqual((state["phase"], state["round"], state["title"]), ("reviewing", 1, "회원 탈퇴 배치 추가"))
 
-        self.assertTrue(self.run_cmd("reviewing", "--dir", self.dir, "--number", "7")["ok"])
         review, diff = self.files()
-        self.assertTrue(self.run_cmd("feedback", "--dir", self.dir, "--review", review, "--diff", diff)["ok"])
+        self.assertTrue(self.run_cmd("feedback", "--dir", self.dir, "--round", "1", "--review", review, "--diff", diff)["ok"])
+        # 같은 차수를 다시 보내면(재시도) 화면을 바꾸지 않고 성공으로 알린다
+        again = self.run_cmd("feedback", "--dir", self.dir, "--round", "1", "--review", review, "--diff", diff)
+        self.assertEqual((again["ok"], again.get("already")), (True, True))
         state = self.state()
         self.assertEqual(state["phase"], "feedback")
         self.assertEqual(state["review"]["items"][0]["id"], 1)
@@ -392,7 +395,7 @@ class FlowTest(ServerCase):
 
         proc = self.start_wait()
         self.assertEqual(self.page_post("select", {"number": 7})[0], 200)
-        self.assertEqual(self.finish(proc), {"type": "select", "number": 7})
+        self.assertEqual(self.finish(proc), {"type": "select", "number": 7, "round": 2})
 
     def test_feedback_out_of_range_is_rejected(self):
         self.page_post("select", {"number": 7})
@@ -400,7 +403,7 @@ class FlowTest(ServerCase):
         path = Path(self.tmp.name) / "bad.json"
         path.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
         _, diff = self.files()
-        out = self.run_cmd("feedback", "--dir", self.dir, "--review", str(path), "--diff", diff)
+        out = self.run_cmd("feedback", "--dir", self.dir, "--round", "1", "--review", str(path), "--diff", diff)
         self.assertFalse(out["ok"])
         self.assertIn("src/Batch.kt:30", out["error"])
 
@@ -410,20 +413,36 @@ class FlowTest(ServerCase):
         self.assertEqual(self.finish(proc)["type"], "select")
         proc = self.start_wait()
         self.assertEqual(self.page_post("cancel")[0], 200)
-        self.assertEqual(self.finish(proc), {"type": "cancel", "number": 7})
+        self.assertEqual(self.finish(proc), {"type": "cancel", "number": 7, "round": 1})
         state = self.state()
         self.assertEqual(state["phase"], "list")
         self.assertIn("#7 리뷰를 취소했습니다", state["message"])
 
         # 취소한 뒤에 도착한 피드백은 받지 않는다
         review, diff = self.files()
-        out = self.run_cmd("feedback", "--dir", self.dir, "--review", review, "--diff", diff)
+        feedback = lambda r: self.run_cmd("feedback", "--dir", self.dir, "--round", r, "--review", review, "--diff", diff)
+        out = feedback("1")
         self.assertEqual((out["ok"], out["cancelled"]), (False, True))
-        self.page_post("select", {"number": 8})
-        out = self.run_cmd("feedback", "--dir", self.dir, "--review", review, "--diff", diff)
+
+        # 같은 PR을 다시 골라도 이전 차수의 피드백은 받지 않고, 새 차수의 피드백만 받는다
+        self.page_post("select", {"number": 7})
+        out = feedback("1")
         self.assertEqual((out["ok"], out["cancelled"]), (False, True))
         self.assertEqual(self.state()["phase"], "reviewing")
-        self.assertTrue(self.port_open())
+        self.assertTrue(feedback("2")["ok"])
+        self.assertEqual(self.state()["phase"], "feedback")
+
+    def test_cancel_before_skill_takes_select_drops_both(self):
+        self.page_post("select", {"number": 7})
+        self.assertEqual(self.page_post("cancel")[0], 200)
+        self.assertEqual(rs.control(self.dir, "GET", "event", timeout=5, query="?timeout=0.5")[0], 204)
+
+    def test_prs_with_bad_input_reports_json(self):
+        bad = Path(self.tmp.name) / "bad.json"
+        bad.write_text("", encoding="utf-8")
+        out = self.run_cmd("prs", "--dir", self.dir, "--viewer", "me", "--prs", str(bad))
+        self.assertFalse(out["ok"])
+        self.assertIn("PR 목록", out["error"])
 
     def test_close(self):
         proc = self.start_wait()
@@ -453,8 +472,26 @@ class LifetimeTest(ServerCase):
         self.run_cmd("stop", "--dir", self.dir)
         self.wait_gone()
         self.assertEqual(self.finish(self.start_wait()), {"type": "closed"})
-        out = self.run_cmd("reviewing", "--dir", self.dir, "--number", "7")
+        out = self.run_cmd("done", "--dir", self.dir, "--url", "https://example.com")
         self.assertEqual((out["ok"], out["closed"]), (False, True))
+
+    def poll_for(self, seconds, query):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                self.request("GET", "api/state" + query)
+            except (urllib.error.URLError, OSError):
+                return
+            time.sleep(0.2)
+
+    def test_idle_polls_do_not_keep_server_alive(self):
+        # 탭을 열어 둔 채 버려 두어도(조작 없이 상태 조회만 하면) 서버가 끝난다
+        self.poll_for(4, "")
+        self.assertTrue(self.wait_gone(5), "조작 없이 상태 조회만 했는데 서버가 끝나지 않았습니다")
+
+    def test_active_polls_keep_server_alive(self):
+        self.poll_for(3, "?active=1")
+        self.assertTrue(self.port_open(), "사용자가 조작 중인데 서버가 끝났습니다")
 
 
 if __name__ == "__main__":

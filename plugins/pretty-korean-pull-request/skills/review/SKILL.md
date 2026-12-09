@@ -12,7 +12,7 @@ description: 저장소의 열린 PR을 골라 자연스러운 한국어로 리�
 | `SERVER start --repo <저장소> --viewer <login>` | 표준 입력으로 받은 PR 목록으로 서버를 띄우고 브라우저를 연다 |
 | `SERVER wait --dir <dir>` | 페이지에서 사용자가 한 다음 동작을 JSON 한 줄로 출력하고 끝난다 |
 | `SERVER ranges --diff <파일>` | 파일별로 코멘트를 달 수 있는 줄 범위를 출력한다 |
-| `SERVER feedback --dir <dir> --review <파일> --diff <파일>` | 피드백 편집 화면을 보여 준다 |
+| `SERVER feedback --dir <dir> --round <R> --review <파일> --diff <파일>` | 피드백 편집 화면을 보여 준다 |
 | `SERVER done --dir <dir> --url <url>` | 게시 결과를 보여 준다. 사용자는 목록으로 돌아가 다른 PR을 고를 수 있다 |
 | `SERVER error --dir <dir> --message <문장>` | 오류를 보여 준다. 사용자는 목록으로 돌아갈 수 있다 |
 | `SERVER prs --dir <dir> --viewer <login>` | 표준 입력으로 받은 PR 목록으로 페이지의 목록을 새로 고친다 |
@@ -49,9 +49,9 @@ description: 저장소의 열린 PR을 골라 자연스러운 한국어로 리�
 
 | 출력 | 처리 |
 |---|---|
-| `{"type":"select","number":N}` | 3~4단계(리뷰, 피드백 쓰기)를 진행한다 |
+| `{"type":"select","number":N,"round":R}` | 3~4단계(리뷰, 피드백 쓰기)를 진행한다. `round`는 4단계에서 그대로 넘긴다 |
 | `{"type":"publish",...}` | 5단계(게시)를 진행한다 |
-| `{"type":"cancel","number":N}` | 사용자가 그 PR의 리뷰를 취소하고 목록으로 돌아갔다. 아무것도 게시하지 않고, `wait`를 다시 백그라운드로 실행한 뒤 텍스트 없이 턴을 끝낸다 |
+| `{"type":"cancel","number":N,"round":R}` | 사용자가 그 PR의 리뷰를 취소하고 목록으로 돌아갔다. 아무것도 게시하지 않고, `wait`를 다시 백그라운드로 실행한 뒤 텍스트 없이 턴을 끝낸다 |
 | `{"type":"close"}`, `{"type":"closed"}` | 아무것도 게시하지 않고, 텍스트 없이 턴을 끝낸다. `wait`를 다시 실행하지 않는다 |
 
 페이지는 사용자가 닫을 때까지 열려 있다. 리뷰를 하나 게시하거나 취소해도 목록으로 돌아가서 다른 PR을 고를 수 있으므로, `close`와 `closed`가 아니면 처리를 마친 뒤 항상 `wait`를 다시 백그라운드로 실행한다. `closed`는 사용자가 페이지를 30분 넘게 버려 두었거나 서버가 끝난 경우다.
@@ -60,19 +60,28 @@ description: 저장소의 열린 PR을 골라 자연스러운 한국어로 리�
 
 ## 3. 리뷰
 
-페이지는 PR을 고른 순간 리뷰 중 화면으로 바뀐다. 따로 알릴 필요는 없다.
+페이지는 PR을 고른 순간 리뷰 중 화면으로 바뀐다. 따로 알릴 필요는 없다. **문제를 찾는 일은 Claude Code의 `/code-review`에 맡기고**, 이 스킬은 그 결과를 확인해서 한국어 피드백으로 옮긴다.
 
-1. PR 정보와 diff를 받는다. diff는 세션 폴더에 저장하고 Read로 읽는다. 길면 나눠서 읽는다.
+1. PR 정보와 diff를 받는다. diff는 세션 폴더에 저장한다.
    ```bash
    gh pr view <번호> --json title,author,headRefOid,files,body
    gh pr diff <번호> > <dir>/pr.diff
    ```
-2. diff 밖의 코드를 봐야 하면 PR head를 받아서 읽는다. **작업 트리와 현재 브랜치는 바꾸지 않는다.** `git checkout`, `git switch`, `gh pr checkout`은 쓰지 않는다.
+2. Skill 도구로 `code-review`를 실행한다. 인자는 PR 번호다. 사용자가 처음 요청할 때 리뷰 강도(`low`, `medium`, `high` 등)를 말했다면 번호 앞에 붙인다.
+   ```
+   Skill(skill: "code-review", args: "<번호>")
+   Skill(skill: "code-review", args: "high <번호>")   ← 사용자가 강도를 말했을 때
+   ```
+   - **`--comment`, `--post`, `--fix`는 절대 붙이지 않는다.** 게시는 사용자가 페이지에서 고른 것만 5단계에서 하고, 작업 트리는 바꾸지 않는다.
+   - `code-review`가 백그라운드로 실행되면 텍스트 없이 턴을 끝낸다. 완료 알림이 오면 결과로 다음 단계를 이어 간다. 이때 `wait`는 실행하지 않는다. 그사이 사용자가 취소하면 4단계의 `feedback`이 `cancelled: true`로 알려 준다.
+   - `code-review`를 쓸 수 없으면(스킬이 없거나 실패하면) diff의 모든 파일을 끝까지 직접 읽고 문제를 찾는다.
+3. 결과의 지적(`file`, `line`, `summary`, `failure_scenario`, `severity`)을 하나씩 실제 코드와 대조한다. `code-review`가 작업 트리의 파일을 읽었을 수 있으므로, 코드는 PR head에서 확인한다. **작업 트리와 현재 브랜치는 바꾸지 않는다.** `git checkout`, `git switch`, `gh pr checkout`은 쓰지 않는다.
    ```bash
    git fetch origin pull/<번호>/head
    git show <headRefOid>:<경로>
    ```
-3. **diff의 모든 파일을 끝까지 읽는다.** PR이 크다는 이유로 파일을 건너뛰지 않는다. 읽으면서 찾은 문제는 바로 기록해 둔다.
+   - PR head의 코드와 맞지 않거나 근거가 틀린 지적은 버린다.
+   - 지적을 새로 만들어 더하지 않는다. 피드백은 `code-review`가 찾은 지적에서만 만든다.
 4. 같은 PR에 이미 달린 리뷰 코멘트는 확인하지 않아도 된다. 겹치는 지적이 있어도 그대로 쓴다.
 
 ## 4. 피드백 쓰기
@@ -93,6 +102,14 @@ description: 저장소의 열린 PR을 골라 자연스러운 한국어로 리�
 | `제안` | 동작은 맞지만 더 나은 방법이 있다(가독성, 성능, 구조) |
 | `질문` | 의도를 확인해야 판단할 수 있다 |
 | `사소` | 이름, 포맷, 오타, 주석 |
+
+`code-review`의 지적은 아래처럼 옮긴다. 기준은 위 표가 우선이다.
+- 잘못 동작하는 지적(`important` 등)은 `버그`
+- 재사용, 단순화, 효율 같은 정리 지적은 `제안`
+- 작성자의 의도에 따라 문제가 아닐 수도 있는 지적은 `질문`
+- `nit`은 내용에 따라 `사소`나 `제안`
+
+`code-review`의 `summary`와 `failure_scenario`를 그대로 번역하지 않는다. 아래 본문 규칙대로, 리뷰 상대에게 쓰는 한국어 코멘트로 새로 쓴다.
 
 ### 본문
 
@@ -143,10 +160,11 @@ O  회원 목록이 비어 있으면 `first()`가 `NoSuchElementException`을 �
    - 피드백이 하나도 없으면 `items`를 빈 배열로 둔다.
 2. 페이지에 넘긴다.
    ```bash
-   SERVER feedback --dir <dir> --review <dir>/review.json --diff <dir>/pr.diff
+   SERVER feedback --dir <dir> --round <select 이벤트의 round> --review <dir>/review.json --diff <dir>/pr.diff
    ```
    - `diff 범위 밖을 가리키는 피드백이 있습니다`로 실패하면, 오류에 나온 피드백을 전체 의견으로 옮기고 다시 실행한다.
-   - `cancelled: true`이면 사용자가 리뷰 중에 취소했다. 이 리뷰는 버리고 3번(`wait`)으로 넘어간다.
+   - `cancelled: true`이면 사용자가 리뷰 중에 취소했거나 다른 PR로 넘어갔다. 이 리뷰는 버리고 3번(`wait`)으로 넘어간다.
+   - `already: true`이면 같은 리뷰가 이미 페이지에 있다. 3번으로 넘어간다.
    - `closed: true`이면 서버가 끝난 것이다. 텍스트 없이 턴을 끝낸다.
 3. `SERVER wait --dir <dir>`를 백그라운드로 실행하고, 텍스트 없이 턴을 끝낸다. 피드백 개수와 내용은 페이지에 나온다.
 

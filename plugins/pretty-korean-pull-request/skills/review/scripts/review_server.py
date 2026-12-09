@@ -6,8 +6,7 @@
 
   start --repo <r> --viewer <login>      gh pr list 출력을 표준 입력으로 받아 서버를 띄우고 브라우저를 연다
   wait --dir <dir>                       페이지에서 사용자가 한 다음 동작을 기다린다
-  reviewing --dir <dir> --number <n>     리뷰 중 화면으로 바꾼다
-  feedback --dir <dir> --review <file> --diff <file>
+  feedback --dir <dir> --round <n> --review <file> --diff <file>
                                          피드백 편집 화면을 보여 준다
   done --dir <dir> --url <url>           게시 결과를 보여 준다. 사용자는 목록으로 돌아가 다른 PR을 고를 수 있다
   error --dir <dir> --message <text>     오류를 보여 준다. 사용자는 목록으로 돌아갈 수 있다
@@ -192,6 +191,8 @@ class Session:
         self.repo = data.get("repo", "")
         self.prs = data.get("prs", [])
         self.number = None
+        self.title = ""
+        self.round = 0  # PR을 고를 때마다 1씩 늘린다. 스킬이 보낸 결과가 지금 리뷰의 것인지 가린다.
         self.review = None
         self.files = None
         self.url = None
@@ -212,7 +213,7 @@ class Session:
         self.lock.notify_all()
 
     def to_list(self, message=None):
-        self.set_phase("list", number=None, review=None, files=None, url=None, message=message)
+        self.set_phase("list", number=None, title="", review=None, files=None, url=None, message=message)
 
     def push(self, event):
         self.events.append(event)
@@ -224,9 +225,8 @@ class Session:
             state["prs"] = self.prs
         if self.number is not None:
             state["number"] = self.number
-            pr = next((p for p in self.prs if p.get("number") == self.number), None)
-            if pr:
-                state["title"] = pr.get("title", "")
+            state["round"] = self.round
+            state["title"] = self.title
         if self.phase in ("feedback", "posting") and self.review is not None:
             state["review"] = self.review
             state["files"] = self.files
@@ -318,7 +318,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if area == "api" and name == "state":
             with session.lock:
-                session.last_page = time.monotonic()
+                # 페이지는 1초마다 상태를 묻는다. 탭을 버려 두어도 서버가 끝나도록,
+                # 사용자가 최근에 키보드나 마우스를 쓴 경우(active=1)만 활동으로 센다.
+                if re.search(r"[?&]active=1(&|$)", self.path):
+                    session.last_page = time.monotonic()
                 session.seen = session.version
                 state = session.state()
             return self.send_json(200, state)
@@ -374,8 +377,9 @@ class Handler(BaseHTTPRequestHandler):
         number = data.get("number")
         if not any(p.get("number") == number for p in s.prs):
             raise Invalid("목록에 없는 PR입니다.")
-        s.set_phase("reviewing", number=number)
-        s.push({"type": "select", "number": number})
+        pr = next(p for p in s.prs if p.get("number") == number)
+        s.set_phase("reviewing", number=number, title=pr.get("title", ""), round=s.round + 1)
+        s.push({"type": "select", "number": number, "round": s.round})
 
     def api_publish(self, s, data):
         if s.phase != "feedback":
@@ -397,9 +401,14 @@ class Handler(BaseHTTPRequestHandler):
     def api_cancel(self, s, data):
         if s.phase not in ("reviewing", "feedback"):
             raise Invalid("취소할 수 있는 단계가 아닙니다.")
-        number = s.number
+        number, round_ = s.number, s.round
         s.to_list(message=f"#{number} 리뷰를 취소했습니다. 아무것도 게시하지 않았습니다.")
-        s.push({"type": "cancel", "number": number})
+        # 스킬이 아직 가져가지 않은 select는 지운다. 리뷰를 시작한 적이 없으니 cancel도 보내지 않는다.
+        pending = [e for e in s.events if e.get("type") == "select" and e.get("round") == round_]
+        if pending:
+            s.events = [e for e in s.events if e not in pending]
+        else:
+            s.push({"type": "cancel", "number": number, "round": round_})
 
     def api_back(self, s, data):
         if s.phase not in ("done", "error"):
@@ -419,21 +428,30 @@ class Handler(BaseHTTPRequestHandler):
         if s.phase in TERMINAL:
             raise Invalid("리뷰가 이미 끝났습니다.")
 
-    def current(self, s, number):
-        """스킬이 다루는 PR이 지금 페이지에서 리뷰 중인 PR인지 확인한다."""
-        self.alive(s)
-        if s.phase != "reviewing" or number != s.number:
-            raise Stale(f"#{number} 리뷰는 사용자가 취소했습니다.")
+    def current(self, s, round_):
+        """스킬이 보낸 결과가 지금 페이지에서 리뷰 중인 차수의 것인지 확인한다.
 
-    def ctl_reviewing(self, s, data):
+        같은 차수의 피드백이 이미 화면에 있으면 True를 돌려준다(재시도한 경우).
+        """
         self.alive(s)
-        s.set_phase("reviewing", number=data.get("number", s.number))
+        try:
+            round_ = int(round_)
+        except (TypeError, ValueError):
+            raise Invalid("round가 올바르지 않습니다. select 이벤트의 round를 그대로 넘겨 주세요.")
+        if round_ != s.round:
+            raise Stale("사용자가 이 리뷰를 취소했거나 다른 PR로 넘어갔습니다.")
+        if s.phase == "list":
+            raise Stale("사용자가 이 리뷰를 취소했습니다.")
+        if s.phase in ("feedback", "posting", "done", "error"):
+            return True
+        return False
 
     def ctl_feedback(self, s, data):
         review = data.get("review")
         if not isinstance(review, dict) or not isinstance(review.get("items"), list):
             raise Invalid("review 형식이 올바르지 않습니다.")
-        self.current(s, review.get("number"))
+        if self.current(s, data.get("round")):
+            return {"ok": True, "already": True}
         for item in review["items"]:
             if item.get("severity") not in SEVERITIES:
                 raise Invalid(f"심각도가 올바르지 않습니다: {item.get('severity')}")
@@ -443,7 +461,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Invalid("diff 범위 밖을 가리키는 피드백이 있습니다: " + ", ".join(bad))
         wanted = {item["path"] for item in review["items"]}
         shown = {path: hunks for path, hunks in files.items() if path in wanted}
-        s.set_phase("feedback", review=review, files=shown, number=review.get("number", s.number))
+        s.set_phase("feedback", review=review, files=shown)
 
     def ctl_done(self, s, data):
         self.alive(s)
@@ -600,7 +618,7 @@ def pr_rows(raw, viewer):
 
 
 def cmd_start(args):
-    raw = json.loads(sys.stdin.read() if args.prs == "-" else Path(args.prs).read_text(encoding="utf-8"))
+    raw = read_json(args.prs, "PR 목록")
     if not raw:
         emit({"ok": False, "empty": True, "error": "열린 PR이 없습니다."}, 1)
     data = {"repo": args.repo, "prs": pr_rows(raw, args.viewer)}
@@ -646,17 +664,26 @@ def simple(args, name, body):
         emit({"ok": False, "cancelled": True, "error": (value or {}).get("error", "")}, 1)
     if status != 200:
         emit({"ok": False, "error": (value or {}).get("error", f"HTTP {status}")}, 1)
-    emit({"ok": True})
+    emit(value if isinstance(value, dict) else {"ok": True})
+
+
+def read_json(source, what):
+    """파일이나 표준 입력('-')의 JSON을 읽는다. 읽지 못하면 오류를 JSON 한 줄로 출력하고 끝낸다."""
+    try:
+        text = sys.stdin.read() if source == "-" else Path(source).read_text(encoding="utf-8")
+        return json.loads(text)
+    except (OSError, ValueError) as e:
+        emit({"ok": False, "error": f"{what}을 읽지 못했습니다: {e}"}, 1)
 
 
 def cmd_feedback(args):
-    review = json.loads(Path(args.review).read_text(encoding="utf-8"))
+    review = read_json(args.review, "review 파일")
     diff = Path(args.diff).read_text(encoding="utf-8", errors="replace")
-    simple(args, "feedback", {"review": review, "diff": diff})
+    simple(args, "feedback", {"review": review, "diff": diff, "round": args.round})
 
 
 def cmd_prs(args):
-    raw = json.loads(sys.stdin.read() if args.prs == "-" else Path(args.prs).read_text(encoding="utf-8"))
+    raw = read_json(args.prs, "PR 목록")
     simple(args, "prs", {"prs": pr_rows(raw, args.viewer)})
 
 
@@ -678,13 +705,11 @@ def main(argv=None):
     p.add_argument("--dir", required=True)
     for name in ("wait", "stop"):
         sub.add_parser(name).add_argument("--dir", required=True)
-    p = sub.add_parser("reviewing")
-    p.add_argument("--dir", required=True)
-    p.add_argument("--number", type=int, required=True)
     p = sub.add_parser("feedback")
     p.add_argument("--dir", required=True)
     p.add_argument("--review", required=True)
     p.add_argument("--diff", required=True)
+    p.add_argument("--round", required=True, help="select 이벤트의 round")
     p = sub.add_parser("done")
     p.add_argument("--dir", required=True)
     p.add_argument("--url", required=True)
@@ -705,8 +730,6 @@ def main(argv=None):
         serve(args.dir)
     elif args.command == "wait":
         cmd_wait(args)
-    elif args.command == "reviewing":
-        simple(args, "reviewing", {"number": args.number})
     elif args.command == "feedback":
         cmd_feedback(args)
     elif args.command == "done":

@@ -199,6 +199,8 @@ const TERMINAL = ['closed'];
 let state = null;      // 서버에서 받은 마지막 상태
 let version = 0;
 let cursor = 0;        // PR 목록에서 고른 위치(화면 순서 기준)
+let cursorPr = null;   // 고른 PR 번호. 목록이 새로 고쳐져도 같은 PR을 가리키도록 번호로도 기억한다
+let lastInput = Date.now();  // 사용자가 마지막으로 키보드나 마우스를 쓴 시각
 let draft = null;      // 피드백 편집 내용. 게시할 때 한 번에 보낸다
 let notice = '';
 let noticeInfo = false;  // 오류가 아니라 안내 문구인지
@@ -266,12 +268,15 @@ const EMOJI = {
 };
 
 function emojify(text) {
-  return text.replace(/:([a-z0-9_+-]+):/g, (all, name) => EMOJI[name] || all);
+  return text.replace(/:([a-z0-9_+-]+):/g, (all, name) => Object.hasOwn(EMOJI, name) ? EMOJI[name] : all);
 }
 
+// 백틱 코드와 ``` 코드 블록 안은 GitHub처럼 이모지로 바꾸지 않는다.
 function inline(text) {
-  return text.split(/(`[^`\n]+`)/).map(part =>
-    part.length > 2 && part.startsWith('`') && part.endsWith('`') ? el('code', {}, part.slice(1, -1)) : emojify(part));
+  return text.split(/(```[\s\S]*?```)/).map(block => block.length >= 6 && block.startsWith('```') && block.endsWith('```')
+    ? block
+    : block.split(/(`[^`\n]+`)/).map(part =>
+      part.length > 2 && part.startsWith('`') && part.endsWith('`') ? el('code', {}, part.slice(1, -1)) : emojify(part)));
 }
 
 function ago(iso) {
@@ -300,7 +305,9 @@ async function post(name, body) {
 
 async function poll() {
   try {
-    const res = await fetch('api/state', { cache: 'no-store' });
+    // 최근 1분 안에 사용자가 조작했을 때만 활동으로 알린다. 탭을 버려 두면 서버가 30분 뒤에 끝난다.
+    const active = Date.now() - lastInput < 60 * 1000 ? '?active=1' : '';
+    const res = await fetch('api/state' + active, { cache: 'no-store' });
     if (!res.ok) throw new Error(String(res.status));
     const next = await res.json();
     if (next.version !== version) {
@@ -322,7 +329,7 @@ function stop() {
 
 function enter(next) {
   state = next;
-  if (next.phase === 'feedback' && (!draft || draft.number !== next.number)) {
+  if (next.phase === 'feedback' && (!draft || draft.round !== next.round)) {
     draft = makeDraft(next.review);
   }
   if (next.phase === 'list') draft = null;
@@ -341,6 +348,7 @@ function makeDraft(review) {
     .map(x => x.item);
   const d = {
     number: review.number,
+    round: state.round,
     order,           // 목록에 보이는 순서
     cursor: 0,
     editing: null,   // null, 'body', 'suggestion'
@@ -496,7 +504,12 @@ function prSections() {
 function listScreen() {
   const sections = prSections();
   const flat = sections.flatMap(s => s.prs);
+  if (cursorPr !== null) {
+    const at = flat.findIndex(pr => pr.number === cursorPr);
+    if (at >= 0) cursor = at;
+  }
   cursor = Math.min(cursor, Math.max(flat.length - 1, 0));
+  cursorPr = flat.length ? flat[cursor].number : null;
   let index = 0;
   const body = sections.map(section => [
     el('div', { class: 'section' }, section.title, el('span', { class: 'count' }, section.prs.length)),
@@ -504,10 +517,11 @@ function listScreen() {
       const i = index++;
       return el('div', {
         class: 'pr' + (i === cursor ? ' active' : ''),
-        onclick: () => { cursor = i; select(pr.number); },
+        onclick: () => { cursor = i; cursorPr = pr.number; select(pr.number); },
         onmousemove: e => {
           if (cursor === i) return;
           cursor = i;
+          cursorPr = pr.number;
           lastFocus = focusKey();  // 마우스로 고른 줄은 스크롤하지 않는다
           document.querySelectorAll('.pr.active').forEach(row => row.classList.remove('active'));
           e.currentTarget.classList.add('active');
@@ -769,9 +783,10 @@ document.addEventListener('keydown', e => {
 
   if (state.phase === 'list') {
     const flat = prSections().flatMap(s => s.prs);
-    if (e.key === 'ArrowDown' || e.key === 'j') { cursor = Math.min(cursor + 1, flat.length - 1); render(); }
-    else if (e.key === 'ArrowUp' || e.key === 'k') { cursor = Math.max(cursor - 1, 0); render(); }
-    else if (e.key === 'Enter' && flat.length) select(flat[cursor].number);
+    const move = to => { cursor = Math.max(0, Math.min(to, flat.length - 1)); cursorPr = flat.length ? flat[cursor].number : null; render(); };
+    if (e.key === 'ArrowDown' || e.key === 'j') move(cursor + 1);
+    else if (e.key === 'ArrowUp' || e.key === 'k') move(cursor - 1);
+    else if (e.key === 'Enter' && flat.length) select((flat.find(pr => pr.number === cursorPr) || flat[Math.min(cursor, flat.length - 1)]).number);
     else if (e.key === 'Escape') closePage();
     else return;
     e.preventDefault();
@@ -780,6 +795,8 @@ document.addEventListener('keydown', e => {
 
   if (state.phase === 'reviewing' && e.key === 'Escape') { e.preventDefault(); cancel(); return; }
   if (state.phase === 'done' || state.phase === 'error') {
+    // 버튼이나 링크에 포커스가 있으면 Enter는 그 버튼이나 링크가 처리한다.
+    if (e.key === 'Enter' && e.target.closest && e.target.closest('button, a')) return;
     if (e.key === 'Enter') back();
     else if (e.key === 'Escape') closePage();
     else return;
@@ -811,6 +828,10 @@ function focusEnd(id) {
   box.focus();
   box.setSelectionRange(box.value.length, box.value.length);
   if (id !== 'summary') grow(box);
+}
+
+for (const type of ['keydown', 'pointerdown', 'wheel']) {
+  document.addEventListener(type, () => { lastInput = Date.now(); }, { capture: true, passive: true });
 }
 
 poll();
